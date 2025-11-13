@@ -1,0 +1,1 @@
+py main.py --package-name "MyPackage" --repository-url "/path/to/repo" --test-repo-mode --package-version "1.0.0" --output-image "graph.png" --ascii-tree-mode --max-depth 3
