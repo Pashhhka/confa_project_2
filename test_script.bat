@@ -1,1 +1,1 @@
-py main.py --package-name "MyPackage" --repository-url "/path/to/repo" --test-repo-mode --package-version "1.0.0" --output-image "graph.png" --ascii-tree-mode --max-depth 3
+py main.py --package-name "requests" --repository-url "https://github.com/psf/requests" --package-version "2.31.0" --output-image "graph.png" --max-depth 3
