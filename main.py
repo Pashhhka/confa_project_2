@@ -7,6 +7,7 @@ import zipfile
 from urllib.parse import urlparse
 from urllib.request import urlopen, Request
 from urllib.error import URLError
+from collections import deque
 
 
 def validate_args(args):
@@ -21,13 +22,17 @@ def validate_args(args):
         if not args.repository_url or not args.repository_url.strip():
             errors.append("repository_url must be a non-empty string when test_repo_mode is False")
     else:
-        if not args.repository_url or not args.repository_url.strip():
-            errors.append("repository_url (path to test repo) must be a non-empty string when test_repo_mode is True")
+        if not args.test_repo_path or not args.test_repo_path.strip():
+            errors.append("test_repo_path must be a non-empty string when test_repo_mode is True")
 
     # test_repo_mode
     if not isinstance(args.test_repo_mode, bool):
-        # argparse уже гарантирует bool, но на всякий случай
         pass
+
+    # test_repo_path (если нужен)
+    if args.test_repo_mode:
+        if not os.path.exists(args.test_repo_path):
+            errors.append(f"test_repo_path '{args.test_repo_path}' does not exist")
 
     # package_version
     if not args.package_version or not args.package_version.strip():
@@ -39,7 +44,6 @@ def validate_args(args):
 
     # ascii_tree_mode
     if not isinstance(args.ascii_tree_mode, bool):
-        # argparse уже гарантирует bool, но на всякий случай
         pass
 
     # max_depth
@@ -50,14 +54,38 @@ def validate_args(args):
         raise ValueError("Validation errors:\n" + "\n".join(errors))
 
 
+def load_test_graph(path):
+    """
+    Загружает граф из тестового файла.
+    Формат:
+    A -> B
+    A -> C
+    B -> D
+    """
+    graph = {}
+    with open(path, 'r', encoding='utf-8') as f:
+        for line in f:
+            line = line.strip()
+            if '->' in line:
+                src, dest = line.split('->')
+                src = src.strip()
+                dest = dest.strip()
+                if src not in graph:
+                    graph[src] = []
+                graph[src].append(dest)
+    return graph
+
+
+def get_dependencies_from_test_graph(graph, package_name):
+    return graph.get(package_name, [])
+
+
 def extract_dependencies_from_setup_py(content):
     """
     Извлекает зависимости из install_requires в setup.py.
-    Улучшенная версия, умеет работать с переменными.
+    Улучшенная версия, умеет работать с переменными и условиями версий.
     """
     # Найдём, что передаётся в install_requires
-    # Ищем install_requires = ...
-    # Это может быть переменная или список
     install_requires_match = re.search(r'install_requires\s*=\s*([^\n,]+)', content)
     if not install_requires_match:
         return []
@@ -66,23 +94,69 @@ def extract_dependencies_from_setup_py(content):
 
     # Если это переменная (например, install_requires=requires)
     if not value.startswith('['):
-        # Найдём определение этой переменной
         var_name = value
-        # Ищем: var_name = [ ... ]
         var_pattern = rf'{var_name}\s*=\s*\[(.*?)\]'
         var_match = re.search(var_pattern, content, re.DOTALL)
         if not var_match:
             return []
         req_str = var_match.group(1)
     else:
-        # Это прямой список
         req_str = value.strip().strip('[]')
 
-    # Разбиваем по запятым, убираем кавычки/апострофы
-    deps = [d.strip().strip('"\'') for d in req_str.split(',')]
-    # Убираем пустые строки
-    deps = [d for d in deps if d]
-    return deps
+    # Убираем комментарии (строки, начинающиеся с #)
+    lines = req_str.splitlines()
+    filtered_lines = []
+    for line in lines:
+        stripped = line.strip()
+        if stripped and not stripped.startswith('#'):
+            # Удаляем комментарии в конце строки
+            comment_pos = -1
+            in_string = False
+            quote_char = None
+            for i, char in enumerate(line):
+                if char in ('"', "'"):
+                    if not in_string:
+                        in_string = True
+                        quote_char = char
+                    elif char == quote_char:
+                        in_string = False
+                        quote_char = None
+                elif char == '#' and not in_string:
+                    comment_pos = i
+                    break
+            if comment_pos != -1:
+                line = line[:comment_pos]
+            filtered_lines.append(line)
+    req_str = ''.join(filtered_lines)
+
+    # Используем ast.literal_eval для безопасного парсинга списка
+    import ast
+    list_str = f"[{req_str}]"
+    try:
+        # Убираем лишние запятые в конце
+        list_str = list_str.rstrip(',')
+        deps_list = ast.literal_eval(list_str)
+        if isinstance(deps_list, list):
+            deps = deps_list
+        else:
+            deps = []
+    except (ValueError, SyntaxError):
+        # Если не удалось распарсить, возвращаем пустой список
+        deps = []
+
+    # deps теперь список строк
+    # Убираем кавычки и пробелы
+    final_deps = []
+    for dep in deps:
+        dep = dep.strip().strip('"\'')
+        if dep:
+            # Извлекаем только имя пакета, убирая спецификаторы версий
+            # package>=1.0 -> package
+            package_name = re.split(r'[<>=!~]', dep)[0].strip()
+            if package_name:
+                final_deps.append(package_name)
+
+    return final_deps
 
 
 def extract_dependencies_from_pyproject_toml(content):
@@ -244,11 +318,75 @@ def get_dependencies_from_repo_url(repo_url, package_version):
         os.unlink(temp_zip_path)
 
 
+def build_dependency_graph_bfs(start_package, config):
+    """
+    Строит граф зависимостей с учетом max_depth и циклов.
+    Использует BFS (итеративно).
+    """
+    max_depth = config['max_depth']
+    test_mode = config['test_repo_mode']
+    graph_data = None
+    get_deps_func = None
+
+    if test_mode:
+        graph_data = load_test_graph(config['test_repo_path'])
+        get_deps_func = lambda pkg: get_dependencies_from_test_graph(graph_data, pkg)
+    else:
+        repo_url = config['repository_url']
+        package_version = config['package_version']
+        # ВАЖНО: Эта функция работает ТОЛЬКО для start_package в реальном режиме
+        get_deps_func = lambda pkg: get_dependencies_from_repo_url(repo_url, package_version) if pkg == start_package else []
+
+    graph = {}
+    visited = set()
+    # Очередь для BFS: (package, depth)
+    queue = deque([(start_package, 0)])
+
+    while queue:
+        current, depth = queue.popleft()
+
+        if depth > max_depth:
+            continue
+
+        if current in visited:
+            continue
+
+        visited.add(current)
+
+        # Получаем зависимости текущего пакета
+        try:
+            # ВАЖНО: в тестовом режиме мы можем получить зависимости для любого пакета
+            # В реальном режиме - только для start_package
+            if test_mode:
+                deps = get_deps_func(current)
+            else:
+                if depth == 0:
+                    deps = get_deps_func(current)
+                else:
+                    deps = []
+        except Exception as e:
+            print(f"Error getting dependencies for {current}: {e}", file=sys.stderr)
+            deps = []
+
+        # Добавляем зависимости в граф
+        # Теперь мы добавляем узел в граф, даже если depth > 0, если deps != []
+        graph[current] = deps
+
+        # Добавляем зависимости в очередь для следующего уровня (если не превышена глубина)
+        if depth + 1 <= max_depth:
+            for dep in deps:
+                if dep not in visited:
+                    queue.append((dep, depth + 1))
+
+    return graph
+
+
 def main():
     parser = argparse.ArgumentParser(description="Dependency Graph Visualizer")
     parser.add_argument('--package-name', type=str, required=True, help='Name of the package to analyze')
     parser.add_argument('--repository-url', type=str, required=True, help='URL to repository or path to test repo')
     parser.add_argument('--test-repo-mode', action='store_true', help='Enable test repository mode')
+    parser.add_argument('--test-repo-path', type=str, required=False, help='Path to test repository graph file (required if test-repo-mode is True)')
     parser.add_argument('--package-version', type=str, required=True, help='Version of the package')
     parser.add_argument('--output-image', type=str, required=True, help='Name of the output image file')
     parser.add_argument('--ascii-tree-mode', action='store_true', help='Enable ASCII tree output mode')
@@ -263,24 +401,33 @@ def main():
         print(f"  package_name: {args.package_name}")
         print(f"  repository_url: {args.repository_url}")
         print(f"  test_repo_mode: {args.test_repo_mode}")
+        if args.test_repo_mode:
+            print(f"  test_repo_path: {args.test_repo_path}")
         print(f"  package_version: {args.package_version}")
         print(f"  output_image: {args.output_image}")
         print(f"  ascii_tree_mode: {args.ascii_tree_mode}")
         print(f"  max_depth: {args.max_depth}")
 
-        # --- НОВОЕ: Этап 2 ---
-        print("\n[STAGE 2] Collecting direct dependencies...")
+        # --- НОВОЕ: Этап 3 ---
+        print("\n[STAGE 3] Building dependency graph using BFS...")
 
-        if args.test_repo_mode:
-            # В тестовом режиме возвращаем фиктивные зависимости
-            print("Test mode enabled. Using mock dependencies.")
-            dependencies = ["requests>=2.25.0", "click>=8.0.0"]
-        else:
-            dependencies = get_dependencies_from_repo_url(args.repository_url, args.package_version)
+        config_dict = {
+            'max_depth': args.max_depth,
+            'test_repo_mode': args.test_repo_mode,
+            'test_repo_path': args.test_repo_path,
+            'repository_url': args.repository_url,
+            'package_version': args.package_version
+        }
 
-        print("Direct dependencies found:")
-        for dep in dependencies:
-            print(f"  - {dep}")
+        graph = build_dependency_graph_bfs(args.package_name, config_dict)
+
+        print("\nDependency graph built:")
+        print("{")
+        items = list(graph.items())
+        for i, (pkg, deps) in enumerate(items):
+            comma = "," if i < len(items) - 1 else ""
+            print(f'  "{pkg}": {deps}{comma}')
+        print("}")
 
     except ValueError as e:
         print(e, file=sys.stderr)

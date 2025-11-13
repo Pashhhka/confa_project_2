@@ -1,0 +1,1 @@
+py main.py --package-name "requests" --repository-url "https://github.com/psf/requests" --package-version "2.31.0" --output-image "graph.png" --max-depth 1
