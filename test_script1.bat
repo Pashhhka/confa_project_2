@@ -1,1 +1,1 @@
-py main.py --package-name "A" --repository-url "https://example.com" --test-repo-mode --test-repo-path "test_graph.txt" --package-version "1.0.0" --output-image "graph.png" --max-depth 3
+py main.py --package-name "A" --repository-url "https://example.com" --test-repo-mode --test-repo-path "test_graph.txt" --package-version "1.0.0" --output-image "graph.png" --max-depth 3 --show-load-order

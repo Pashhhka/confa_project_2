@@ -381,6 +381,47 @@ def build_dependency_graph_bfs(start_package, config):
     return graph
 
 
+def topological_sort(graph):
+    """
+    Выполняет топологическую сортировку графа зависимостей.
+    graph: dict {pkg: [список пакетов, от которых pkg зависит]}
+    """
+    in_degree = {}
+    all_nodes = set()
+
+    # Собираем все узлы
+    for pkg, deps in graph.items():
+        all_nodes.add(pkg)
+        for dep in deps:
+            all_nodes.add(dep)
+
+    # Инициализируем in_degree: сколько пакетов pkg зависит от других
+    for node in all_nodes:
+        in_degree[node] = len(graph.get(node, []))
+
+    # Начинаем с узлов, не зависящих ни от кого (их in_degree = 0)
+    queue = [node for node in all_nodes if in_degree[node] == 0]
+    result = []
+
+    while queue:
+        current = queue.pop(0)
+        result.append(current)
+
+        # Уменьшаем in_degree узлов, от которых зависит current
+        # Это означает: ищем pkg, где current в deps
+        for pkg, deps in graph.items():
+            if current in deps:
+                in_degree[pkg] -= 1
+                if in_degree[pkg] == 0:
+                    queue.append(pkg)
+
+    # Проверка на цикл
+    if len(result) != len(all_nodes):
+        print("[WARNING] Cycle detected in dependency graph, topological sort may be incomplete.", file=sys.stderr)
+
+    return result
+
+
 def main():
     parser = argparse.ArgumentParser(description="Dependency Graph Visualizer")
     parser.add_argument('--package-name', type=str, required=True, help='Name of the package to analyze')
@@ -391,6 +432,7 @@ def main():
     parser.add_argument('--output-image', type=str, required=True, help='Name of the output image file')
     parser.add_argument('--ascii-tree-mode', action='store_true', help='Enable ASCII tree output mode')
     parser.add_argument('--max-depth', type=int, required=True, help='Maximum depth for dependency analysis')
+    parser.add_argument('--show-load-order', action='store_true', help='Show the load order of dependencies (topological sort)')
 
     args = parser.parse_args()
 
@@ -407,6 +449,7 @@ def main():
         print(f"  output_image: {args.output_image}")
         print(f"  ascii_tree_mode: {args.ascii_tree_mode}")
         print(f"  max_depth: {args.max_depth}")
+        print(f"  show_load_order: {args.show_load_order}")
 
         # --- НОВОЕ: Этап 3 ---
         print("\n[STAGE 3] Building dependency graph using BFS...")
@@ -428,6 +471,14 @@ def main():
             comma = "," if i < len(items) - 1 else ""
             print(f'  "{pkg}": {deps}{comma}')
         print("}")
+
+        # --- НОВОЕ: Этап 4 ---
+        if args.show_load_order:
+            print("\n[STAGE 4] Calculating load order (topological sort)...")
+            load_order = topological_sort(graph)
+            print("\nLoad order:")
+            for pkg in load_order:
+                print(f"  - {pkg}")
 
     except ValueError as e:
         print(e, file=sys.stderr)
